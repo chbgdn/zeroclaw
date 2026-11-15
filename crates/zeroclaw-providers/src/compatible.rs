@@ -3882,7 +3882,7 @@ impl OpenAiCompatibleModelProvider {
         let mut pending_tool_call_ids = Vec::new();
         let mut tool_name_map = std::collections::HashMap::new();
 
-        let native: Vec<NativeMessage> = messages
+        let mut native: Vec<NativeMessage> = messages
             .iter()
             .map(|message| {
                 let prepared = contents.as_mut().and_then(Iterator::next);
@@ -4039,6 +4039,34 @@ impl OpenAiCompatibleModelProvider {
                 }
             })
             .collect();
+
+        // Strict OpenAI-compatible providers (DeepSeek and endpoints sharing
+        // its deserializer) reject the ENTIRE request when any `role:"tool"`
+        // message lacks `tool_call_id`, so one dangling tool turn poisons the
+        // conversation permanently (upstream issue 12263). Drop such rows at
+        // the conversion boundary with a WARN; the live history is preserved.
+        native.retain(|message| {
+            if message.role == "tool" && message.tool_call_id.is_none() {
+                let detail = match message.content.as_ref() {
+                    Some(MessageContent::Text(text)) => {
+                        ::serde_json::json!({ "content_chars": text.chars().count() })
+                    }
+                    Some(MessageContent::Parts(parts)) => {
+                        ::serde_json::json!({ "content_parts": parts.len() })
+                    }
+                    None => ::serde_json::json!({}),
+                };
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(detail),
+                    "dropped tool-result message without any recoverable tool_call_id: a strict provider would reject the whole request over it"
+                );
+                return false;
+            }
+            true
+        });
 
         self.relocate_tool_result_media(native)
     }
